@@ -10,7 +10,7 @@ def parameter_report(config):
     system = TrainingSystem(config)
     model = system.model
     groups = {
-        "token, stress and voice embeddings": [model.tokens, model.stress, model.voices, model.frame_voices, model.frame_position],
+        "token, stress and voice embeddings": [model.tokens, model.stress, model.voices, model.frame_voices, model.frame_position, model.spread],
         "text encoder": [model.encoder],
         "duration predictor": [model.duration],
         "frame transformer A + pitch/voicing/energy head": [model.prosody_stack, model.prosody_head, model.prosody_projection],
