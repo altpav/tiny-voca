@@ -1,19 +1,4 @@
-"""tiny-voca v2: feed-forward transformer with a pitch-driven source-filter head.
-
-All weights start random. Tensor conventions: hidden [B,T,C], frame features
-[B,T], waveform [B,S]. Acoustic frame i is centred on sample ``i * hop``.
-
-    phoneme + stress + voice -> transformer encoder -> duration predictor
-        -> repeat tokens by duration (supervised durations while training)
-        -> frame transformer A -> pitch / voicing / energy
-        -> frame transformer B -> filter parameters
-        -> harmonic pulse train (from pitch) and noise, each shaped by its
-           time-varying filter in the STFT domain -> 24 kHz waveform
-
-The waveform head has no neural upsampling network. The oscillator supplies the
-periodicity that a tiny decoder cannot render reliably on its own; the network
-only has to predict slowly varying spectral envelopes (complex cepstra), which
-is what keeps the voice from sounding buzzy or unstable at this size.
+"""tiny-voca v2:
 """
 
 import math
