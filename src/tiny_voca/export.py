@@ -256,12 +256,24 @@ class Exportable(nn.Module):
         total = ends[0, -1]
         frame = torch.arange(total, device=tokens.device)[None]
         index = _FrameOwners.apply(ends, frame) if self.optimized else (ends[:, None, :] <= frame[:, :, None]).sum(-1)
-        owned = durations.gather(1, index).clamp_min(1)
-        offset = frame - (ends.gather(1, index) - durations.gather(1, index))
-        relative = (offset.to(hidden.dtype) + 0.5) / owned
-        features = torch.stack((relative, 1 - relative, torch.log1p(owned.to(hidden.dtype)) / 4), dim=-1)
-        expanded = hidden.gather(1, index[..., None].expand(-1, -1, hidden.shape[-1]))
-        expanded = expanded + m.frame_position(features) + m.frame_voices(voice)[:, None]
+        
+        #owned = durations.gather(1, index).clamp_min(1)
+        #offset = frame - (ends.gather(1, index) - durations.gather(1, index))
+        #relative = (offset.to(hidden.dtype) + 0.5) / owned
+        #features = torch.stack((relative, 1 - relative, torch.log1p(owned.to(hidden.dtype)) / 4), dim=-1)
+        #expanded = hidden.gather(1, index[..., None].expand(-1, -1, hidden.shape[-1]))
+        #expanded = expanded + m.frame_position(features) + m.frame_voices(voice)[:, None]
+
+        d = durations.to(hidden.dtype)
+        starts = d.cumsum(1) - d
+        sigma = 0.25 + 0.5 * d * torch.sigmoid(m.spread(hidden).squeeze(-1))
+        t = (frame.to(hidden.dtype) + 0.5)[..., None]
+        logits = -((t - (starts + d / 2)[:, None]) ** 2) / (2 * sigma[:, None] ** 2)
+        weights = logits.masked_fill((durations == 0)[:, None], float("-inf")).softmax(-1)
+        relative = (weights * ((t - starts[:, None]) / d.clamp_min(1)[:, None]).clamp(0, 1)).sum(-1)
+        features = torch.stack((relative, 1 - relative, (weights * (torch.log1p(d) / 4)[:, None]).sum(-1)), dim=-1)
+        expanded = torch.bmm(weights, hidden) + m.frame_position(features) + m.frame_voices(voice)[:, None]
+        
         frame_mask = None if self.optimized else torch.ones_like(frame, dtype=torch.bool)
         # Pitch, voicing, energy.
         prosody_hidden = m.prosody_stack(expanded, frame_mask)
