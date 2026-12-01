@@ -27,7 +27,7 @@ class Config:
     heads: int = 4
     feedforward: int = 640
     kernel: int = 7
-    encoder_layers: int = 4
+    encoder_layers: int = 6
     prosody_layers: int = 2
     acoustic_layers: int = 5
     dropout: float = 0.1
