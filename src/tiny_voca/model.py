@@ -65,38 +65,47 @@ class Attention(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, attention=True, dilation=1):
         super().__init__()
-        self.norm1 = nn.LayerNorm(c.channels)
-        self.attention = Attention(c.channels, c.heads, c.dropout)
+        if attention:
+            self.norm1 = nn.LayerNorm(c.channels)
+            self.attention = Attention(c.channels, c.heads, c.dropout)
+        else:
+            self.norm1 = self.attention = None
         self.norm2 = nn.LayerNorm(c.channels)
-        self.depthwise = nn.Conv1d(c.channels, c.channels, c.kernel, padding=c.kernel // 2, groups=c.channels)
+        
+        self.depthwise = nn.Conv1d(c.channels, c.channels, c.kernel, padding=dilation * (c.kernel // 2), dilation=dilation, groups=c.channels)
+        
         self.expand = nn.Linear(c.channels, c.feedforward)
         self.project = nn.Linear(c.feedforward, c.channels)
         self.dropout = nn.Dropout(c.dropout)
 
     def forward(self, x, mask, table):
-        if mask is None:
-            x = x + self.dropout(self.attention(self.norm1(x), None, table))
-            y = self.depthwise(self.norm2(x).transpose(1, 2)).transpose(1, 2)
-            return x + self.dropout(self.project(self.dropout(F.gelu(self.expand(y)))))
-        keep = mask[..., None]
-        x = (x + self.dropout(self.attention(self.norm1(x), mask, table))) * keep
-        # Mask before the convolution so padded positions cannot leak back in.
-        y = self.depthwise((self.norm2(x) * keep).transpose(1, 2)).transpose(1, 2)
+        keep = None if mask is None else mask[..., None]
+        if self.attention is not None:
+            x = x + self.dropout(self.attention(self.norm1(x), mask, table))
+            if keep is not None:
+                x = x * keep
+        h = self.norm2(x)
+        if keep is not None:
+            h = h * keep  # mask before the convolution so padded positions cannot leak back in
+        y = self.depthwise(h.transpose(1, 2)).transpose(1, 2)
         y = self.project(self.dropout(F.gelu(self.expand(y))))
-        return (x + self.dropout(y)) * keep
+        x = x + self.dropout(y)
+        return x if keep is None else x * keep
 
 
 class Stack(nn.Module):
-    def __init__(self, c, layers):
+    def __init__(self, c, layers, attention=True, dilations=None):
         super().__init__()
-        self.blocks = nn.ModuleList(Block(c) for _ in range(layers))
+        dilations = tuple(dilations) if dilations else (1,) * layers
+        self.blocks = nn.ModuleList(Block(c, attention, d) for d in dilations)
         self.norm = nn.LayerNorm(c.channels)
         self.width = c.channels // c.heads
+        self.uses_attention = attention
 
     def forward(self, x, mask):
-        table = rotary_table(x.shape[1], self.width, x.device)
+        table = rotary_table(x.shape[1], self.width, x.device) if self.uses_attention else None
         for block in self.blocks:
             x = block(x, mask, table)
         out = self.norm(x)
@@ -264,10 +273,13 @@ class TinyVoca(nn.Module):
         self.frame_voices = nn.Embedding(len(c.speakers), c.channels)
         self.frame_position = nn.Linear(3, c.channels)
         self.prosody_stack = Stack(c, c.prosody_layers)
+        self.spread = nn.Linear(c.channels, 1)  # per-token Gaussian width for upsampling
+        nn.init.zeros_(self.spread.weight)
+        nn.init.constant_(self.spread.bias, -0.85)  # sigmoid(-0.85) approx 0.3
         # Outputs: continuous log(F0/reference), voiced logit, normalized log RMS energy.
         self.prosody_head = nn.Linear(c.channels, 3)
         self.prosody_projection = nn.Linear(3, c.channels)
-        self.acoustic_stack = Stack(c, c.acoustic_layers)
+        self.acoustic_stack = Stack(c, c.acoustic_layers, attention=False, dilations=[2 ** (i % 3) for i in range(c.acoustic_layers)])
         self.vocoder = SourceFilter(c)
         phones = torch.zeros(c.vocab_size, dtype=torch.bool)
         phones[sorted(PHONE_IDS)] = True
@@ -286,8 +298,8 @@ class TinyVoca(nn.Module):
         return self.encoder(x, mask), mask
 
     def expand(self, hidden, durations, token_mask, speakers):
-        """Repeat token states by integer durations (zero is allowed for pause
-        tokens) and add each frame's position inside its token."""
+        """Gaussian upsampling, each frame is a soft mix of nearby token states centred on the token's span.
+        Zero-duration (absent pause) tokens get no weight."""
         if durations.shape != token_mask.shape or bool((durations < 0).any()) or bool((durations[~token_mask] != 0).any()):
             raise ValueError("invalid durations")
         lengths = durations.sum(1)
@@ -296,15 +308,22 @@ class TinyVoca(nn.Module):
         if bool((lengths > self.config.max_frames).any()):
             raise UtteranceTooLong("utterance exceeds max_frames; split the input")
         size = int(lengths.max())
-        ends = durations.cumsum(1)
-        frame = torch.arange(size, device=hidden.device)[None].expand(hidden.shape[0], size).contiguous()
-        index = torch.searchsorted(ends, frame, right=True).clamp(max=durations.shape[1] - 1)
-        owned = durations.gather(1, index).clamp_min(1)
-        offset = frame - (ends.gather(1, index) - durations.gather(1, index))
-        relative = (offset.to(hidden.dtype) + 0.5) / owned
-        features = torch.stack((relative, 1 - relative, torch.log1p(owned.to(hidden.dtype)) / 4), dim=-1)
-        mask = frame < lengths[:, None]
-        expanded = hidden.gather(1, index[..., None].expand(-1, -1, hidden.shape[-1]))
+        
+        d = durations.float()
+        starts = d.cumsum(1) - d
+        centre = starts + d / 2
+        sigma = 0.25 + 0.5 * d * torch.sigmoid(self.spread(hidden).squeeze(-1).float())
+        t = (torch.arange(size, device=hidden.device, dtype=torch.float32) + 0.5)[None, :, None]  # frame i sits at i + 0.5
+        logits = -((t - centre[:, None]) ** 2) / (2 * sigma[:, None] ** 2)
+        weights = logits.masked_fill((durations == 0)[:, None], float("-inf")).softmax(-1)  # [B, F, N]
+        
+        # position-in-token features, smoothed with the same weights
+        relative_each = ((t - starts[:, None]) / d.clamp_min(1)[:, None]).clamp(0, 1)
+        relative = (weights * relative_each).sum(-1)
+        length_feature = (weights * (torch.log1p(d) / 4)[:, None]).sum(-1)
+        features = torch.stack((relative, 1 - relative, length_feature), dim=-1).to(hidden.dtype)
+        mask = torch.arange(size, device=hidden.device)[None] < lengths[:, None]
+        expanded = torch.bmm(weights.to(hidden.dtype), hidden)
         expanded = expanded + self.frame_position(features) + self.frame_voices(speakers)[:, None]
         return expanded * mask[..., None], mask, lengths
 
